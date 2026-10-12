@@ -279,9 +279,96 @@ def vendor_lfx_audioreactive(env):
     print(f"✓ Vendored LedFx-look audio_reactive.h over stock libdeps copy (from {vendored})")
 
 
+# --- NP_MIC_HEAL ------------------------------------------------------------------
+# A soft reset (task-watchdog reboot, OTA, {"rb":true}) can leave the INMP441 delivering
+# all-zero samples forever; only a power cycle used to fix it (seen 2026-10-09/10). A live
+# mic always has a noise floor, so a long run of EXACT zeros means a dead link, not a quiet
+# room. After 10 s of all-zero batches, the FFT task (the only I2S reader, so no race)
+# uninstalls the I2S driver, holds the clocks stopped (INMP441 powers down without SCK),
+# and reinstalls it on the same pins. Retries at most every 30 s (a failed reinit reads as
+# zeros too). Guarded by USERMOD_ROOM_MIC_UPLOADER; marker-keyed, idempotent.
+
+NP_HEAL_MARKER = "NP_MIC_HEAL"
+
+NP_HEAL_BASE_ANCHOR = "    virtual bool isInitialized(void) {return(_initialized);}\n"
+NP_HEAL_BASE = NP_HEAL_BASE_ANCHOR + """
+    /* NP_MIC_HEAL: restart the driver on its current pins (no-op unless overridden) */
+    virtual void npReinit() {}
+"""
+
+NP_HEAL_I2S_ANCHOR = ("    virtual void deinitialize() {\n      _initialized = false;\n"
+                      "      esp_err_t err = i2s_driver_uninstall(AR_I2S_PORT);\n")
+NP_HEAL_I2S = """    // NP_MIC_HEAL: stop the I2S clocks long enough for the mic to power down, then restart
+    virtual void npReinit() {
+      i2s_pin_config_t p = _pinConfig;
+      int8_t mclk = _mclkPin;
+      deinitialize();
+      delay(500);
+      initialize(p.ws_io_num, p.data_in_num, p.bck_io_num, mclk);
+      delay(250);  // same settle time as setup()
+    }
+
+""" + NP_HEAL_I2S_ANCHOR
+
+NP_HEAL_FFT = """#ifdef USERMOD_ROOM_MIC_UPLOADER
+    // NP_MIC_HEAL: 10 s of exact-zero samples = dead I2S link (a live mic has a noise floor)
+    {
+      static uint32_t npZeroSince = 0, npLastHeal = 0;
+      bool npAllZero = true;
+      for (uint16_t i = 0; i < samplesFFT; i++) if (vReal[i] != 0.0f) { npAllZero = false; break; }
+      uint32_t npNow = millis();
+      if (!npAllZero) npZeroSince = 0;
+      else if (!npZeroSince) npZeroSince = npNow;
+      else if (audioSource && npNow - npZeroSince > 10000 && npNow - npLastHeal > 30000) {
+        USER_PRINTLN(F("AR: NP_MIC_HEAL - mic silent 10 s (all-zero samples), restarting I2S"));
+        audioSource->npReinit();
+        npLastHeal = npNow;
+        npZeroSince = 0;
+      }
+    }
+#endif
+"""
+
+
+def inject_mic_heal(env):
+    """Inject the dead-mic I2S restart into the fetched audioreactive lib."""
+    if "USERMOD_ROOM_MIC_UPLOADER" not in _build_defines(env):
+        return  # npReinit lands in the shared audio_source.h; keep other envs untouched
+    lib = os.path.join(env.subst("$PROJECT_LIBDEPS_DIR/$PIOENV"), "wled-audioreactive")
+    ar_path = os.path.join(lib, "audio_reactive.h")
+    src_path = os.path.join(lib, "audio_source.h")
+    if not (os.path.exists(ar_path) and os.path.exists(src_path)):
+        return
+    try:
+        with open(ar_path) as f:
+            ar = f.read()
+        with open(src_path) as f:
+            so = f.read()
+        if NP_HEAL_MARKER in ar and NP_HEAL_MARKER in so:
+            return  # already injected
+        if (NP_TAP_COPY_ANCHOR not in ar or NP_HEAL_BASE_ANCHOR not in so
+                or NP_HEAL_I2S_ANCHOR not in so):
+            print("Warning: NP_MIC_HEAL anchors not found — audioreactive upstream changed; "
+                  "mic self-heal NOT injected.")
+            return
+        if NP_HEAL_MARKER not in so:
+            so = so.replace(NP_HEAL_BASE_ANCHOR, NP_HEAL_BASE, 1)
+            so = so.replace(NP_HEAL_I2S_ANCHOR, NP_HEAL_I2S, 1)
+            with open(src_path, 'w') as f:
+                f.write(so)
+        if NP_HEAL_MARKER not in ar:
+            ar = ar.replace(NP_TAP_COPY_ANCHOR, NP_TAP_COPY_ANCHOR + NP_HEAL_FFT, 1)
+            with open(ar_path, 'w') as f:
+                f.write(ar)
+        print("✓ Injected NP_MIC_HEAL dead-mic I2S restart into wled-audioreactive")
+    except Exception as e:
+        print(f"Warning: Could not inject NP_MIC_HEAL: {e}")
+
+
 # Run immediately when script is loaded
 patch_audioreactive_lib(None, None, env)
 vendor_lfx_audioreactive(env)   # must precede the injectors — they patch on top of the LFX file
 inject_pcm_tap(env)
 keep_local_mic_on_hub75(env)
 inject_viz_gain(env)
+inject_mic_heal(env)

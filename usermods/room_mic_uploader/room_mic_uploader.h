@@ -4,6 +4,7 @@
 #include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 #include "esp_heap_caps.h"
+#include "esp_task_wdt.h"
 #include "np_cloud_ca.h"                  // NP_CLOUD_CA: Let's Encrypt roots for the HTTPS cloud
 #include "uart_link.h"                    // b2-13 inter-board UART1 frame codec (shared with Board 2)
 #include "np_lyrics.h"                    // P1: pure timing model + word font/color (host-tested)
@@ -1122,14 +1123,21 @@ class RoomMicUploader : public Usermod {
 
       // The inter-board UART link comes up first and independently of the (large) multipart
       // body: the heartbeat + RE-CHECK path must work even if the ingest buffer fails to alloc.
+      // The HTTPS handshake is software P-256 on core 0 (no ECC accelerator on the S3) sharing
+      // the CPU with the FFT task; it can starve core-0 IDLE past IDF's default 5 s task
+      // watchdog (2026-10-11 backtraces: ecp_mul in ssl_write_client_key_exchange). Re-init
+      // just widens the timeout; WLED's own watchdog is off (WLED_WATCHDOG_TIMEOUT 0).
+      esp_task_wdt_init(20, true);   // ponytail: blunt; restartable ECC or keep-alive TLS if 20 s ever trips
       netMux = xSemaphoreCreateMutex();   // before any task that talks to the cloud
       xTaskCreatePinnedToCore(uartTrampoline, "npUart", 4096, this, 1, &uartTask, 0);
 
       if (!allocBody()) return;
       ready = true;
-      // Pin to core 0 (protocol/FFT core) at low priority so the blocking POST never
-      // competes with LED rendering in the main loop on core 1.
-      xTaskCreatePinnedToCore(taskTrampoline, "npIngest", 12288, this, 1, &ingestTask, 0);
+      // Pin to core 0 (protocol/FFT core) so the blocking POST never competes with LED
+      // rendering in the main loop on core 1. Priority 0 = IDLE's: the TLS handshake is seconds
+      // of crypto with no yield, and at priority 1 it starved core-0 IDLE into the task watchdog
+      // (2026-10-11 backtrace: cloudOpen -> WiFiClientSecure::connect). Equal priority time-slices.
+      xTaskCreatePinnedToCore(taskTrampoline, "npIngest", 12288, this, 0, &ingestTask, 0);
       USER_PRINTF("[ingest] room_mic_uploader up (body %u B, window %us @ %u Hz, cadence %ums)\n",
                    (unsigned)bodyTotal, (unsigned)CAPTURE_SECONDS, (unsigned)SAMPLE_RATE, (unsigned)CADENCE_MS);
 
@@ -1137,7 +1145,7 @@ class RoomMicUploader : public Usermod {
       // poll + /lyrics fetch never blocks ingest or the render loop. No buffer => lyrics no-op.
       netBuf = (char *)heap_caps_malloc(LYRICS_NETCAP, MALLOC_CAP_SPIRAM);
       if (!netBuf) netBuf = (char *)malloc(LYRICS_NETCAP);
-      if (netBuf) xTaskCreatePinnedToCore(lyricsTrampoline, "npLyrics", 8192, this, 1, &lyricsTask, 0);
+      if (netBuf) xTaskCreatePinnedToCore(lyricsTrampoline, "npLyrics", 8192, this, 0, &lyricsTask, 0);   // prio 0: TLS, see npIngest
       else USER_PRINTLN(F("[lyrics] OOM: response buffer — lyrics mode disabled"));
     }
 
