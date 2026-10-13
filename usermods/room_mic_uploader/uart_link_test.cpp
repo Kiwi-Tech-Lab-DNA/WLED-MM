@@ -95,9 +95,9 @@ int main() {
   assert(!roundtrip(d, buf, n));
   assert(roundtrip(d, buf, uart_make_grab(0, buf, sizeof buf)) && d.type == UART_KNOB_GRAB);
 
-  // heartbeat flags: 5-byte heartbeat parses, and a 4-byte one still does (flags 0)
+  // heartbeat flags + preset: 6-byte heartbeat parses, and a 4-byte one still does (flags 0)
   uint8_t hf = 0xFF;
-  assert(roundtrip(d, buf, uart_make_heartbeat_flags(77, UART_HB_WIFI, buf, sizeof buf)) && d.len == 5);
+  assert(roundtrip(d, buf, uart_make_heartbeat_flags(77, UART_HB_WIFI, 172, buf, sizeof buf)) && d.len == 6 && d.payload[5] == 172);
   assert(uart_parse_heartbeat(d, &up, &hf) && up == 77 && hf == UART_HB_WIFI);
   assert(roundtrip(d, buf, uart_make_heartbeat(78, buf, sizeof buf)) && uart_parse_heartbeat(d, &up, &hf) && hf == 0);
 

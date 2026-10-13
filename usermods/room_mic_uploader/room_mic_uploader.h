@@ -791,6 +791,7 @@ class RoomMicUploader : public Usermod {
       uint8_t buf[UART_MAX_FRAME];
       uint32_t last_hb = 0, last_knob = 0, last_audio = 0;
       uint8_t  lastHbFlags = 0;
+      uint8_t  lastHbPreset = 0;
       um_data_t *um = nullptr;
       for (;;) {
         while (Serial1.available()) {
@@ -841,10 +842,12 @@ class RoomMicUploader : public Usermod {
           Serial1.write(buf, n);
         }
         uint8_t hbFlags = (WLED_CONNECTED ? UART_HB_WIFI : 0) | (ingestBusy ? UART_HB_INGEST : 0);
-        if (now - last_hb >= HEARTBEAT_MS || hbFlags != lastHbFlags) {   // a flag change goes out at once
+        uint8_t hbPreset = currentPreset;                                 // Board 2's auto mode needs the live mode
+        if (now - last_hb >= HEARTBEAT_MS || hbFlags != lastHbFlags || hbPreset != lastHbPreset) {   // a change goes out at once
           last_hb = now;
           lastHbFlags = hbFlags;
-          size_t n = uart_make_heartbeat_flags(now / 1000, hbFlags, buf, sizeof buf);
+          lastHbPreset = hbPreset;
+          size_t n = uart_make_heartbeat_flags(now / 1000, hbFlags, hbPreset, buf, sizeof buf);
           Serial1.write(buf, n);
         }
         vTaskDelay(pdMS_TO_TICKS(10));

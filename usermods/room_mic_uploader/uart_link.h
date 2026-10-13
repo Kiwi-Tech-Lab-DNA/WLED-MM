@@ -32,6 +32,7 @@ enum UartFrameType : uint8_t {
                            //          ACK (arg 0). nowplaying-project/docs/offline-mode.md §Wire
   UART_RESET      = 0x04,  // either : empty (b2-10, not built here)
   UART_HEARTBEAT  = 0x05,  // both   : uptime_s u32 LE [, flags u8 — B1: bit0 = WiFi connected, bit1 = ingest in flight]
+                           //          [, preset u8 — B1: currentPreset, the live mode (0 = none)]
                            //          (a 4-byte heartbeat = flags unknown)
   // Builder (nowplaying-project/docs/builder.md §Wire). All u8, no padding.
   UART_KNOB_GRAB     = 0x06,  // B2->B1 : flags u8 (bit0: 1=grab, 0=release). No ACK.
@@ -117,10 +118,10 @@ static inline size_t uart_make_heartbeat(uint32_t uptime_s, uint8_t *out, size_t
                    (uint8_t)(uptime_s >> 16), (uint8_t)(uptime_s >> 24) };
   return uart_encode(UART_HEARTBEAT, p, 4, out, cap);
 }
-static inline size_t uart_make_heartbeat_flags(uint32_t uptime_s, uint8_t flags, uint8_t *out, size_t cap) {
-  uint8_t p[5] = { (uint8_t)uptime_s, (uint8_t)(uptime_s >> 8),
-                   (uint8_t)(uptime_s >> 16), (uint8_t)(uptime_s >> 24), flags };
-  return uart_encode(UART_HEARTBEAT, p, 5, out, cap);
+static inline size_t uart_make_heartbeat_flags(uint32_t uptime_s, uint8_t flags, uint8_t preset, uint8_t *out, size_t cap) {
+  uint8_t p[6] = { (uint8_t)uptime_s, (uint8_t)(uptime_s >> 8),
+                   (uint8_t)(uptime_s >> 16), (uint8_t)(uptime_s >> 24), flags, preset };
+  return uart_encode(UART_HEARTBEAT, p, 6, out, cap);
 }
 static inline size_t uart_make_audio(const uint8_t *bins, uint8_t volume, uint8_t peak, uint8_t *out, size_t cap) {
   uint8_t p[UART_AUDIO_BINS + 2];
