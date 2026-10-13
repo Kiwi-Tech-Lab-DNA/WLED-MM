@@ -38,7 +38,8 @@ enum UartFrameType : uint8_t {
   UART_KNOB_GRAB     = 0x06,  // B2->B1 : flags u8 (bit0: 1=grab, 0=release). No ACK.
                               //          While grabbed Board 1 stops applying the mode knob; its
                               //          KNOB_EVENT value becomes the raw detent count (B2 diffs it).
-  UART_PREVIEW       = 0x07,  // B2->B1 : seg u8, slot u8 — applyPreset(slot) (one segment). No ACK.
+  UART_PREVIEW       = 0x07,  // B2->B1 : seg u8, slot u8 [, fade u8 — x10 ms: cross-fade from the current frame]
+                              //          — applyPreset(slot) (one segment). No ACK.
   UART_PRESET_SAVE   = 0x08,  // B2->B1 : slot u8, panel u8, strip u8, name[LEN-3] (no NUL; >32 truncated)
   UART_PRESET_DELETE = 0x09,  // B2->B1 : slot u8
   UART_CYCLE_SET     = 0x0A,  // B2->B1 : n u8, slots[n] u8 (n 1..40, slots 1..250)

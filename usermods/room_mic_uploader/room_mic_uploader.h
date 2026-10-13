@@ -163,6 +163,19 @@ class RoomMicUploader : public Usermod {
     // atomic float write so it applies inline. -1 == nothing pending.
     volatile int16_t pendingBri    = -1;   // 0..255 brightness to apply
     volatile int16_t pendingPreset = -1;   // preset slot to apply
+    // Cross-fade (Board 2's auto mode: PREVIEW with a fade byte). uartTask sets fadeReq; the overlay
+    // snapshots the outgoing frame and hands the slot to loop() (fadeApply); loop() applies it with no
+    // WLED transition; the overlay then blends snapshot -> new effect over fadeMs. Knob/Builder applies
+    // cancel it. Freeze-frame: the old look holds still while it fades out.
+    volatile uint8_t  fadeReq   = 0;       // slot to fade to (0 = none)
+    volatile uint16_t fadeReqMs = 0;
+    volatile uint8_t  fadeApply = 0;       // snapshot taken: loop() applies this slot
+    volatile uint8_t  fadeSlot  = 0;       // fading to this slot (0 = idle)
+    uint16_t fadeMs = 0;
+    uint32_t fadeT0 = 0;                   // 0 = holding the snapshot until the preset lands
+    uint32_t fadeAt = 0;                   // when the snapshot was taken (a preset that never lands: give up)
+    uint32_t *fadeSnap = nullptr;
+    int       fadeLen = 0;
     volatile int8_t  pendingPower  = -1;   // POWER from Board 2: 0 standby, 1 on
     bool             knobGrabbed   = false; // KNOB_GRAB: Board 2 owns the mode knob (uartTask-only state)
 
@@ -814,6 +827,9 @@ class RoomMicUploader : public Usermod {
               // the seg byte is informational. No ACK.
               uint8_t slot = dec.payload[1];
               if (slot >= 1 && slot <= 250) pendingPreset = slot;
+            } else if (dec.type == UART_PREVIEW && dec.len == 3) {
+              uint8_t slot = dec.payload[1];               // with a fade byte: cross-fade (auto mode)
+              if (slot >= 1 && slot <= 250) { fadeReqMs = dec.payload[2] * 10; fadeReq = slot; }
             } else if (dec.type == UART_POWER && dec.len == 1) {
               pendingPower = dec.payload[0] ? 1 : 0;
             } else if (dec.type == UART_PRESET_SAVE || dec.type == UART_PRESET_DELETE || dec.type == UART_CYCLE_SET
@@ -1173,7 +1189,15 @@ class RoomMicUploader : public Usermod {
       int16_t p = pendingPreset;
       if (p >= 0) {
         pendingPreset = -1;
+        fadeSlot = 0; fadeApply = 0;                   // a knob / Builder apply is instant: drop any fade
         applyPreset((uint8_t)p, CALL_MODE_DIRECT_CHANGE);
+      }
+      uint8_t fp = fadeApply;
+      if (fp) {
+        fadeApply = 0;
+        jsonTransitionOnce = true;                     // the overlay does the fade: no WLED transition
+        transitionDelayTemp = 0;                       // (its mid-transition effect cut would show through)
+        applyPreset(fp, CALL_MODE_DIRECT_CHANGE);      // (playlist.cpp's apply-once pattern)
       }
       int16_t b = pendingBri;
       if (b >= 0) {
@@ -1236,6 +1260,47 @@ class RoomMicUploader : public Usermod {
     // render(): same glyphs/layout/word_color, drawn with strip.setPixelColorXY. Global
     // brightness still folds in at show(), so the bright knob keeps working.
     void handleOverlayDraw() override {
+      drawLyrics();
+      drawFade();                                      // last: it blends whatever the frame ended up as
+    }
+
+    // Cross-fade, see fadeReq. Pixels are read/written raw (getPixelColorRestored: the HUB75 buffer is
+    // lossless); global brightness still folds in at show().
+    void drawFade() {
+      uint8_t req = fadeReq;
+      if (req) {                                       // snapshot the outgoing frame, then let loop() switch
+        fadeReq = 0;
+        int n = strip.getLengthTotal();
+        if (!fadeSnap || fadeLen != n) {
+          free(fadeSnap);
+          fadeSnap = (uint32_t *)malloc(n * sizeof(uint32_t));
+          fadeLen = fadeSnap ? n : 0;
+        }
+        if (!fadeSnap) { pendingPreset = req; return; } // OOM: switch without the fade
+        for (int i = 0; i < n; i++) fadeSnap[i] = strip.getPixelColorRestored(i);
+        fadeMs = fadeReqMs ? fadeReqMs : 1;
+        fadeT0 = 0; fadeAt = millis();
+        fadeSlot = req;
+        fadeApply = req;
+        return;
+      }
+      uint8_t slot = fadeSlot;
+      if (!slot || !fadeSnap) return;
+      uint32_t now = millis();
+      uint8_t mix = 0;                                 // 0 = all snapshot
+      if (!fadeT0) {
+        if (currentPreset == slot) fadeT0 = now ? now : 1;      // the new look is rendering: start
+        else if (now - fadeAt > 1500) { fadeSlot = 0; return; } // it never landed: let the frame through
+      } else {
+        uint32_t el = now - fadeT0;
+        if (el >= fadeMs) { fadeSlot = 0; return; }
+        mix = el * 255 / fadeMs;
+      }
+      for (int i = 0; i < fadeLen; i++)
+        strip.setPixelColor(i, color_blend(fadeSnap[i], strip.getPixelColorRestored(i), mix));
+    }
+
+    void drawLyrics() {
       if (!lyricsActive || !strip.isMatrix) return;
       const std::string *wp = currentWord();
       if (!wp) return;
